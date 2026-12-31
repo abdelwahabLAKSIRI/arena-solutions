@@ -1,0 +1,473 @@
+# [2.1] Intro to RL - https://learn.arena.education/chapter2_rl/01_intro_rl
+#
+# Paste the page's setup code into the first cell, then work through the exercises cell by cell.
+# Run a cell with the "Run Cell" link above each `# %%`, or select lines and press Shift+Enter.
+
+# %%
+import os
+import sys
+from pathlib import Path
+
+IN_COLAB = "google.colab" in sys.modules
+
+chapter = "chapter2_rl"
+repo = "ARENA_materials"
+branch = "main"
+
+# Install dependencies
+try:
+    import jaxtyping
+except:
+    %pip install "wandb>=0.18" einops "gymnasium[atari,other]>=1.2,<2" "ale-py>=0.10" pygame jaxtyping
+
+# Get root directory, handling 3 different cases: (1) Colab, (2) notebook not in ARENA repo, (3) notebook in ARENA repo
+root = (
+    "/content"
+    if IN_COLAB
+    else "/root"
+    if repo not in os.getcwd()
+    else str(next(p for p in Path.cwd().parents if p.name == repo))
+)
+
+if Path(root).exists() and not Path(f"{root}/{chapter}").exists():
+    if not IN_COLAB:
+        !sudo apt-get install unzip
+        %pip install jupyter ipython --upgrade
+
+    if not os.path.exists(f"{root}/{chapter}"):
+        !wget -P {root} https://github.com/ARENA-education/ARENA_materials/archive/refs/heads/{branch}.zip
+        !unzip {root}/{branch}.zip '{repo}-{branch}/{chapter}/exercises/*' -d {root}
+        !mv {root}/{repo}-{branch}/{chapter} {root}/{chapter}
+        !rm {root}/{branch}.zip
+        !rmdir {root}/{repo}-{branch}
+
+
+if f"{root}/{chapter}/exercises" not in sys.path:
+    sys.path.append(f"{root}/{chapter}/exercises")
+
+os.chdir(f"{root}/{chapter}/exercises")
+# %%
+import os
+import random
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TypeAlias
+
+import einops
+import gymnasium as gym
+import matplotlib.pyplot as plt
+import numpy as np
+import plotly.graph_objects as go
+from tqdm.auto import tqdm
+
+Arr: TypeAlias = np.ndarray
+
+max_episode_steps = 1000
+N_RUNS = 200
+
+# Make sure exercises are in the path
+chapter = "chapter2_rl"
+section = "part1_intro_to_rl"
+root_dir = next(p for p in Path.cwd().parents if (p / chapter).exists())
+exercises_dir = root_dir / chapter / "exercises"
+section_dir = exercises_dir / section
+
+import part1_intro_to_rl.tests as tests
+import part1_intro_to_rl.utils as utils
+from plotly_utils import cliffwalk_imshow, imshow, line
+from part1_intro_to_rl.utils import GridWorld, Environment
+# %%
+class Toy(Environment):
+    def dynamics(self, state: int, action: int):
+        """
+        Sets up dynamics for the toy environment:
+            - In state s_L, we move to s_0 & get +0 reward regardless of action
+            - In state s_R, we move to s_0 & get +2 reward regardless of action
+            - In state s_0,
+                - action LEFT=0 leads to s_L & get +1,
+                - action RIGHT=1 leads to s_R & get +0
+        """
+        (SL, S0, SR) = (0, 1, 2)
+        LEFT = 0
+
+        assert 0 <= state < self.num_states and 0 <= action < self.num_actions
+
+        if state == S0:
+            (next_state, reward) = (SL, 1) if action == LEFT else (SR, 0)
+        elif state == SL:
+            (next_state, reward) = (S0, 0)
+        elif state == SR:
+            (next_state, reward) = (S0, 2)
+        else:
+            raise ValueError(f"Invalid state: {state}")
+
+        return (np.array([next_state]), np.array([reward]), np.array([1]))
+
+    def __init__(self):
+        # start in s_0 (state 1): it's the only state with a choice to make
+        super().__init__(num_states=3, num_actions=2, start=1)
+# %%
+toy = Toy()
+
+actions = ["a_L", "a_R"]
+states = ["s_L", "s_0", "s_R"]
+
+imshow(
+    toy.T,  # dimensions (s, a, s_next)
+    title="Transition probabilities T(s_next | s, a) for toy environment",
+    facet_col=0,
+    facet_labels=[f"Current state is s = {s}" for s in states],
+    y=actions,
+    x=states,
+    labels={
+        "x": "Next state, s_next",
+        "y": "Action taken, a",
+        "color": "Transition<br>Probability",
+    },
+    text_auto=".0f",
+    border=True,
+    width=850,
+    height=350,
+)
+
+imshow(
+    toy.R,  # dimensions (s, a, s_next)
+    title="Rewards R(s, a, s_next) for toy environment",
+    facet_col=0,
+    facet_labels=[f"Current state is s = {s}" for s in states],
+    y=actions,
+    x=states,
+    labels={"x": "Next state, s_next", "y": "Action taken, a", "color": "Reward"},
+    text_auto=".0f",
+    border=True,
+    width=850,
+    height=350,
+)
+# %%
+class Norvig(GridWorld):
+    """The 3x4 Russell & Norvig gridworld, expressed as a `GridWorld` map: a +1 goal in the top-right
+    with a -1 trap directly below it, a wall in the middle, a small step penalty everywhere else, and
+    `slipperiness=0.3` (the chosen action succeeds 70% of the time)."""
+
+    def __init__(self, penalty=-0.04):
+        super().__init__(
+            """
+            ...G
+            .#.T
+            S...
+            """,
+            step_reward=penalty,
+            goal_reward=1.0,
+            trap_reward=-1.0,
+            slipperiness=0.3,
+        )
+
+
+norvig = Norvig()
+tests.test_norvig_gridworld_equivalence(Norvig)
+
+# `render` prints the grid; `show_map` plots it. Here we show a random policy:
+pi_random = np.random.randint(0, norvig.num_actions, (norvig.num_states,))
+norvig.show_map(pi_random, title="Norvig gridworld: random policy")
+# %%
+# Policy Evaluation
+def policy_eval_numerical(env: Environment, pi: Arr, gamma=0.99, eps=1e-8, max_iterations=10_000) -> Arr:
+    """
+    Numerically evaluates the value of a given policy by iterating the Bellman equation
+    Args:
+        env: Environment
+        pi : shape (num_states,) - The policy to evaluate
+        gamma: float - Discount factor
+        eps  : float - Tolerance
+        max_iterations: int - Maximum number of iterations to run
+    Outputs:
+        value : float (num_states,) - The value function for policy pi
+    """
+    num_states = env.num_states
+    T = env.T
+    R = env.R
+
+    V = np.zeros(num_states)
+    for i in range(max_iterations):
+        Q = einops.einsum(T, R + gamma*V, "s a sp, s a sp -> s a")
+        V_new = Q[np.arange(len(Q)), pi]
+        assert V.shape == (num_states,)
+        if np.max(np.abs(V_new - V)) < eps:
+            return V_new
+        V = V_new
+    return V
+
+
+tests.test_policy_eval(policy_eval_numerical, exact=False)
+# %%
+# Exact Policy Evaluation
+def policy_eval_exact(env: Environment, pi: Arr, gamma=0.99) -> Arr:
+    """
+    Finds the exact solution to the Bellman equation.
+    """
+    num_states = env.num_states
+    T = env.T
+    R = env.R
+
+    P_pi = T[np.arange(num_states), pi]
+    R_pi = R[np.arange(num_states), pi]
+
+    r = einops.einsum(P_pi, R_pi, "i j, i j -> i")
+    A = np.eye(num_states) - gamma*P_pi
+
+    return np.linalg.solve(A, r)
+    
+
+
+tests.test_policy_eval(policy_eval_exact, exact=True)
+# %%
+# Policy Improvement
+def policy_improvement(env: Environment, V: Arr, gamma=0.99) -> Arr:
+    """
+    Args:
+        env: Environment
+        V  : (num_states,) value of each state following some policy pi
+    Outputs:
+        pi_better : vector (num_states,) of actions representing a new policy obtained via policy
+                    iteration
+    """
+    T = env.T
+    R = env.R
+
+    Q = einops.einsum(T, R + gamma*V, "s a sp, s a sp -> s a")
+    return np.argmax(Q, axis=1)
+
+
+tests.test_policy_improvement(policy_improvement)
+# %%
+# Find Optimal Policy
+def find_optimal_policy(env: Environment, gamma=0.99, max_iterations=10_000):
+    """
+    Args:
+        env: environment
+    Outputs:
+        pi : (num_states,) int, of actions representing an optimal policy
+    """
+    pi = np.zeros(shape=env.num_states, dtype=int)
+    V = np.zeros(env.num_states)
+
+    for i in range(max_iterations):
+        V = policy_eval_exact(env, pi, gamma)
+        pi = policy_improvement(env, V, gamma)
+
+    return pi
+
+
+tests.test_find_optimal_policy(find_optimal_policy)
+
+penalty = -0.1
+norvig = Norvig(penalty)
+pi_opt = find_optimal_policy(norvig, gamma=0.99)
+norvig.show_map(pi_opt, title=f"Optimal Policy, penalty = {penalty}")
+# %%
+ObsType: TypeAlias = int | np.ndarray
+ActType: TypeAlias = int
+
+
+class DiscreteEnviroGym(gym.Env):
+    """
+    A discrete environment class for reinforcement learning, compatible with OpenAI Gym.
+
+    This class represents a discrete environment where actions and observations are discrete.
+    It is designed to interface with a provided `Environment` object which defines the
+    underlying dynamics, states, and actions.
+
+    Attributes:
+        action_space (gym.spaces.Discrete): The space of possible actions.
+        observation_space (gym.spaces.Discrete): The space of possible observations (states).
+        env (Environment): The underlying environment with its own dynamics and properties.
+    """
+
+    action_space: gym.spaces.Discrete
+    observation_space: gym.spaces.Discrete
+
+    def __init__(self, env: Environment):
+        super().__init__()
+        self.env = env
+        self.observation_space = gym.spaces.Discrete(env.num_states)
+        self.action_space = gym.spaces.Discrete(env.num_actions)
+        self.reset()
+
+    def step(self, action: ActType) -> tuple[ObsType, float, bool, bool, dict]:
+        """
+        Execute an action and return the new state, reward, terminated flag, truncated flag, and additional info.
+        The behaviour of this function depends primarily on the dynamics of the underlying
+        environment.
+        """
+        states, rewards, probs = self.env.dynamics(self.pos, action)
+        idx = self.np_random.choice(len(states), p=probs)
+        new_state, reward = states[idx], rewards[idx]
+        self.pos = new_state
+        terminated = self.pos in self.env.terminal
+        truncated = False
+        info = {"env": self.env}
+        return new_state, reward, terminated, truncated, info
+
+    def reset(self, seed: int | None = None, options=None) -> tuple[ObsType, dict]:
+        """
+        Resets the environment to its initial state.
+        """
+        super().reset(seed=seed)
+        self.pos = self.env.start
+        return self.pos, {}
+
+    def render(self, mode="human"):
+        assert mode == "human", f"Mode {mode} not supported!"
+# %%
+gym.envs.registration.register(
+    id="NorvigGrid-v0",
+    entry_point=DiscreteEnviroGym,
+    max_episode_steps=100,
+    nondeterministic=True,
+    kwargs={"env": Norvig(penalty=-0.04)},
+)
+
+gym.envs.registration.register(
+    id="ToyGym-v0",
+    entry_point=DiscreteEnviroGym,
+    max_episode_steps=2,  # s_0 -> (s_L or s_R) -> s_0
+    nondeterministic=False,
+    kwargs={"env": Toy()},
+)
+# %%
+@dataclass
+class Experience:
+    """
+    A class for storing one piece of experience during an episode run.
+    """
+
+    obs: ObsType
+    act: ActType
+    reward: float
+    new_obs: ObsType
+    new_act: ActType | None = None
+
+
+@dataclass
+class AgentConfig:
+    """Hyperparameters for agents"""
+
+    epsilon: float = 0.1
+    lr: float = 0.05
+    optimism: float = 0
+
+
+defaultConfig = AgentConfig()
+
+
+class Agent:
+    """
+    Base class for agents interacting with an environment.
+
+    You do not need to add any implementation here.
+    """
+
+    rng: np.random.Generator
+
+    def __init__(
+        self,
+        env: DiscreteEnviroGym,
+        config: AgentConfig = defaultConfig,
+        gamma: float = 0.99,
+        seed: int = 0,
+    ):
+        self.env = env
+        self.reset(seed)
+        self.config = config
+        self.gamma = gamma
+        self.num_actions = env.action_space.n
+        self.num_states = env.observation_space.n
+        self.name = type(self).__name__
+
+    def get_action(self, obs: ObsType) -> ActType:
+        raise NotImplementedError()
+
+    def observe(self, exp: Experience) -> None:
+        """
+        Agent observes experience, and updates model as appropriate.
+        Implementation depends on type of agent.
+        """
+        pass
+
+    def reset(self, seed: int) -> None:
+        self.rng = np.random.default_rng(seed)
+
+    def run_episode(self, seed) -> list[float]:
+        """
+        Simulates one episode of interaction, agent learns as appropriate
+
+        Inputs:
+            seed : Seed for the random number generator
+
+        Returns:
+            The rewards obtained during the episode
+        """
+        rewards = []
+        obs, info = self.env.reset(seed=seed)
+        self.reset(seed=seed)
+        done = False
+        while not done:
+            act = self.get_action(obs)
+            new_obs, reward, terminated, truncated, info = self.env.step(act)
+            done = terminated or truncated
+            exp = Experience(obs, act, reward, new_obs)
+            self.observe(exp)
+            rewards.append(reward)
+            obs = new_obs
+        return rewards
+
+    def train(self, n_runs=500):
+        """
+        Run a batch of episodes, and return the total reward obtained per episode
+
+        Inputs:
+            n_runs : The number of episodes to simulate
+
+        Returns:
+            The discounted sum of rewards obtained for each episode
+        """
+        all_returns = []
+        for seed in range(n_runs):
+            rewards = self.run_episode(seed)
+            all_returns.append(utils.sum_rewards(rewards, self.gamma))
+        return all_returns
+
+
+class Random(Agent):
+    def get_action(self, obs: ObsType) -> ActType:
+        return self.rng.integers(0, self.num_actions)
+# %%
+# Cheater Agent
+class Cheater(Agent):
+    def __init__(self, env: DiscreteEnviroGym, config: AgentConfig = defaultConfig, gamma=0.99, seed=0):
+        super().__init__(env, config, gamma, seed)
+        self.opt_pi = find_optimal_policy(env.unwrapped.env, self.gamma)
+
+    def get_action(self, obs):
+        return self.opt_pi[obs]
+
+
+
+env_toy = gym.make("ToyGym-v0")
+agents_toy: list[Agent] = [Cheater(env_toy), Random(env_toy)]
+returns_dict = {}
+for agent in agents_toy:
+    returns = agent.train(n_runs=100)
+    returns_dict[agent.name] = utils.cummean(returns)
+
+line(
+    list(returns_dict.values()),
+    names=list(returns_dict.keys()),
+    title=f"Avg. reward on {env_toy.spec.name}",
+    labels={"x": "Episode", "y": "Avg. reward", "variable": "Agent"},
+    template="simple_white",
+    width=700,
+    height=400,
+)
+# %%
