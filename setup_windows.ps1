@@ -8,9 +8,8 @@
 # Differences from requirements.txt, because some packages don't run on Windows or on older GPUs:
 #   - torch/torchvision/torchaudio come from PyTorch's CUDA 12.6 index instead of PyPI. PyPI's builds
 #     use CUDA 13, which needs NVIDIA driver 580+ and dropped Pascal/Maxwell GPUs (e.g. GTX 10xx).
-#   - jax[cuda13] becomes CPU-only jax (JAX has no CUDA wheels for Windows). Only Brax in [2.3] uses it.
-#   - envpool (Linux only) and liger-kernel (needs Triton, Linux only) are skipped. They're optional
-#     extras for the Atari bonus in [2.3] and for [2.4.2] RLVR, which needs a cloud GPU anyway.
+#   - envpool, liger-kernel (both Linux only) and flashrl (compiles CUDA 13 kernels) are skipped. They're
+#     only used by the Atari/MuJoCo bonuses in [2.3] and by [2.4.2] RLVR, which needs a cloud GPU anyway.
 
 $ErrorActionPreference = "Stop"
 $AnswersDir = $PSScriptRoot
@@ -49,8 +48,7 @@ $TorchSpec = $null
 $WinReqs = foreach ($line in Get-Content (Join-Path $RepoDir "requirements.txt")) {
     $name = ($line -replace "#.*", "").Trim()
     if ($name -match "^torch([<>=!~].*)?$") { $TorchSpec = $name; continue }
-    if ($name -match "^(torchvision|torchaudio|envpool|liger-kernel)\b") { continue }
-    if ($name -match "^jax\[cuda\d+\](.*)$") { "jax$($Matches[1])"; continue }
+    if ($name -match "^(torchvision|torchaudio|envpool|liger-kernel|flashrl)\b") { continue }
     $line
 }
 $ReqFile = Join-Path $env:TEMP "arena_requirements_windows.txt"
@@ -74,6 +72,11 @@ $SitePackages = & $VenvPython -c "import sysconfig; print(sysconfig.get_paths()[
 Write-Host "=== Installing the remaining requirements ==="
 uv pip install --python $VenvPython -r $ReqFile "torch==$TorchVersion"
 if ($LASTEXITCODE -ne 0) { throw "requirements install failed" }
+
+# --- arena_lib, the code shared across chapters (editable, so `git pull` updates it) ---
+Write-Host "=== Installing arena_lib ==="
+uv pip install --python $VenvPython -e $RepoDir
+if ($LASTEXITCODE -ne 0) { throw "arena_lib install failed" }
 
 # --- Jupyter kernel named "arena-env", stored inside the venv ---
 & $VenvPython -m ipykernel install --sys-prefix --name $KernelName --display-name $KernelName
